@@ -133,9 +133,12 @@ final class AppModel: ObservableObject {
         guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return nil }
         var taps = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
         guard CGGetEventTapList(count, &taps, &count) == .success else { return nil }
-        let mouse: CGEventMask = 1 << CGEventType.scrollWheel.rawValue | 1 << CGEventType.otherMouseDown.rawValue
+        let wheel: CGEventMask = 1 << CGEventType.scrollWheel.rawValue
+        // Changing a button takes both its press and its release. Apps that only watch for presses, such as keyboard tools, don't conflict.
+        let button: CGEventMask = 1 << CGEventType.otherMouseDown.rawValue | 1 << CGEventType.otherMouseUp.rawValue
         return taps.prefix(Int(count)).lazy
-            .filter { $0.enabled && $0.options == .defaultTap && $0.eventsOfInterest & mouse != 0 && $0.tappingProcess != getpid() }
+            .filter { $0.enabled && $0.options == .defaultTap && $0.tappingProcess != getpid()
+                && ($0.eventsOfInterest & wheel != 0 || $0.eventsOfInterest & button == button) }
             .compactMap { NSRunningApplication(processIdentifier: $0.tappingProcess)?.localizedName }
             .first
     }
