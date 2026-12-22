@@ -1,0 +1,258 @@
+import AppKit
+import ServiceManagement
+import WhiskerCore
+
+func tr(_ key: String) -> String { Bundle.main.localizedString(forKey: key, value: key, table: nil) }
+
+/// The language of the interface. macOS reads the choice at launch, from the app's own `AppleLanguages` default.
+enum AppLanguage: String, CaseIterable {
+    case system, en, ar, es, fr
+
+    var name: String {
+        switch self {
+        case .system: return tr("System")
+        case .en: return "English"
+        case .ar: return "العربية"
+        case .es: return "Español"
+        case .fr: return "Français"
+        }
+    }
+
+    static var current: AppLanguage {
+        let own = UserDefaults.standard.persistentDomain(forName: Bundle.main.bundleIdentifier ?? "")
+        return (own?["AppleLanguages"] as? [String])?.first.flatMap(AppLanguage.init) ?? .system
+    }
+
+    func select() {
+        if self == .system {
+            UserDefaults.standard.removeObject(forKey: "AppleLanguages")
+        } else {
+            UserDefaults.standard.set([rawValue], forKey: "AppleLanguages")
+        }
+    }
+}
+
+/// Which settings tab is open.
+enum SettingsTab { case buttons, scrolling, apps, general }
+
+/// Loads and saves the configuration as readable JSON.
+struct ConfigStore {
+    var url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appending(path: "Whisker/config.json")
+
+    func load() -> Config {
+        guard let data = try? Data(contentsOf: url) else { return Config() }
+        do {
+            return try JSONDecoder().decode(Config.self, from: data)
+        } catch {
+            // Keep the unreadable file instead of silently replacing the user's settings.
+            let backup = url.deletingPathExtension().appendingPathExtension("unreadable-\(Int(Date().timeIntervalSince1970)).json")
+            try? FileManager.default.moveItem(at: url, to: backup)
+            return Config()
+        }
+    }
+
+    func save(_ config: Config) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Self.encode(config).write(to: url, options: .atomic)
+    }
+
+    static func encode(_ config: Config) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(config)
+    }
+}
+
+final class AppModel: ObservableObject {
+    let engine = Engine()
+    private let store: ConfigStore
+
+    @Published var config: Config {
+        didSet {
+            guard config != oldValue else { return }
+            do { try store.save(config) } catch { alert = error.localizedDescription }
+            applyBehavior()
+        }
+    }
+    @Published private(set) var trusted = false
+    @Published private(set) var conflictingApp: String?
+    /// Bundle ID of the app profile being edited; `nil` edits the settings for all apps.
+    @Published var scope: String?
+    @Published var tab = SettingsTab.buttons
+    @Published var highlighted: Trigger?
+    @Published var isRecording = false {
+        didSet {
+            guard isRecording != oldValue else { return }
+            engine.record(isRecording ? { [weak self] in self?.recorded($0) } : nil)
+        }
+    }
+    /// The mapping waiting for a keyboard shortcut to be pressed.
+    @Published var shortcutTarget: Trigger?
+    @Published var alert: String?
+    @Published private(set) var launchesAtLogin = SMAppService.mainApp.status == .enabled
+
+    private var permissionTimer: Timer?
+
+    init(store: ConfigStore = ConfigStore()) {
+        self.store = store
+        config = store.load()
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.applyBehavior()
+        }
+        applyBehavior()
+        checkPermission()
+        permissionTimer = .scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.checkPermission() }
+        permissionTimer?.tolerance = 0.5
+    }
+
+    // MARK: Permission
+
+    func requestPermission() {
+        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+    }
+
+    private func checkPermission() {
+        let conflict = Self.otherMouseApp()
+        if conflict != conflictingApp { conflictingApp = conflict }
+
+        let now = AXIsProcessTrusted()
+        guard now != trusted else { return }
+        if now {
+            engine.start { [weak self] ok in self?.trusted = ok }
+        } else {
+            engine.stop()
+            trusted = false
+        }
+    }
+
+    /// Another app that changes wheel or extra button events right now, whichever it is.
+    private static func otherMouseApp() -> String? {
+        var count: UInt32 = 0
+        guard CGGetEventTapList(0, nil, &count) == .success, count > 0 else { return nil }
+        var taps = [CGEventTapInformation](repeating: CGEventTapInformation(), count: Int(count))
+        guard CGGetEventTapList(count, &taps, &count) == .success else { return nil }
+        let mouse: CGEventMask = 1 << CGEventType.scrollWheel.rawValue | 1 << CGEventType.otherMouseDown.rawValue
+        return taps.prefix(Int(count)).lazy
+            .filter { $0.enabled && $0.options == .defaultTap && $0.eventsOfInterest & mouse != 0 && $0.tappingProcess != getpid() }
+            .compactMap { NSRunningApplication(processIdentifier: $0.tappingProcess)?.localizedName }
+            .first
+    }
+
+    // MARK: Behaviour
+
+    private func applyBehavior() {
+        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        engine.apply(config.behavior(for: front), lockPointer: config.lockPointer)
+    }
+
+    /// The behaviour shown in the settings window.
+    var edited: Behavior {
+        get { config.apps.first { $0.bundleID == scope }?.behavior ?? config.base }
+        set {
+            if let index = config.apps.firstIndex(where: { $0.bundleID == scope }) {
+                config.apps[index].behavior = newValue
+            } else {
+                config.base = newValue
+            }
+        }
+    }
+
+    private func recorded(_ trigger: Trigger) {
+        if !edited.mappings.contains(where: { $0.trigger == trigger }) {
+            edited.mappings.append(.suggested(for: trigger))
+            sortMappings()
+        }
+        highlighted = trigger
+    }
+
+    private func sortMappings() {
+        func rank(_ t: Trigger) -> [Int] {
+            [t.button, t.chord ?? 0, t.modifiers.rawValue, Gesture.allCases.firstIndex(of: t.gesture)!, t.count]
+        }
+        edited.mappings.sort { rank($0.trigger).lexicographicallyPrecedes(rank($1.trigger)) }
+    }
+
+    func set(_ effect: Effect, for trigger: Trigger) {
+        guard let index = edited.mappings.firstIndex(where: { $0.trigger == trigger }) else { return }
+        edited.mappings[index].effect = effect
+    }
+
+    func remove(_ trigger: Trigger) { edited.mappings.removeAll { $0.trigger == trigger } }
+
+    func chooseItem(for trigger: Trigger) {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.canChooseDirectories = true
+        panel.prompt = tr("Choose")
+        if panel.runModal() == .OK, let url = panel.url { set(.action(.open(url.path)), for: trigger) }
+    }
+
+    // MARK: Apps
+
+    func addApp() {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.application]
+        panel.prompt = tr("Add")
+        guard panel.runModal() == .OK, let url = panel.url, let id = Bundle(url: url)?.bundleIdentifier,
+              !config.apps.contains(where: { $0.bundleID == id }) else { return }
+        let name = FileManager.default.displayName(atPath: url.path).replacingOccurrences(of: ".app", with: "")
+        config.apps.append(AppProfile(bundleID: id, name: name, behavior: config.base))
+    }
+
+    func removeApp(_ id: String) {
+        if scope == id { scope = nil }
+        config.apps.removeAll { $0.bundleID == id }
+    }
+
+    func setCustom(_ custom: Bool, for id: String) {
+        guard let index = config.apps.firstIndex(where: { $0.bundleID == id }) else { return }
+        if !custom, scope == id { scope = nil }
+        config.apps[index].behavior = custom ? config.base : nil
+    }
+
+    // MARK: General
+
+    func setLaunchAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            alert = error.localizedDescription
+        }
+        launchesAtLogin = SMAppService.mainApp.status == .enabled
+    }
+
+    func setLanguage(_ language: AppLanguage) {
+        guard language != .current else { return }
+        language.select()
+        let options = NSWorkspace.OpenConfiguration()
+        options.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: options) { _, error in
+            DispatchQueue.main.async {
+                if let error { self.alert = error.localizedDescription } else { NSApp.terminate(nil) }
+            }
+        }
+    }
+
+    func exportSettings() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Whisker.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try ConfigStore.encode(config).write(to: url) } catch { alert = error.localizedDescription }
+    }
+
+    func importSettings() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let imported = try JSONDecoder().decode(Config.self, from: Data(contentsOf: url))
+            scope = nil
+            config = imported
+        } catch {
+            alert = tr("This file doesn't contain Whisker settings.")
+        }
+    }
+}
