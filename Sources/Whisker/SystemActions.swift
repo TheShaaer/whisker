@@ -92,6 +92,7 @@ enum SystemActions {
         case .back: GestureEvents.navigation(forward: false).forEach { GestureEvents.post($0) }
         case .forward: GestureEvents.navigation(forward: true).forEach { GestureEvents.post($0) }
         case .middleClick: click(button: 3)
+        case .autoScroll: break // the engine does this itself
         }
     }
 

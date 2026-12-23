@@ -13,6 +13,7 @@ struct SettingsView: View {
             TabView(selection: $model.tab) {
                 ButtonsTab(model: model).tabItem { Label("Buttons", systemImage: "computermouse") }.tag(SettingsTab.buttons)
                 ScrollingTab(model: model).tabItem { Label("Scrolling", systemImage: "scroll") }.tag(SettingsTab.scrolling)
+                MiceTab(model: model).tabItem { Label("Mice", systemImage: "cursorarrow.motionlines") }.tag(SettingsTab.mice)
                 AppsTab(model: model).tabItem { Label("Apps", systemImage: "square.grid.2x2") }.tag(SettingsTab.apps)
                 GeneralTab(model: model).tabItem { Label("General", systemImage: "gearshape") }.tag(SettingsTab.general)
             }
@@ -32,8 +33,10 @@ private struct Notices: View {
     @ObservedObject var model: AppModel
     var body: some View {
         if !model.trusted {
-            Notice(symbol: "lock.shield", title: "Whisker needs Accessibility access",
-                   text: "macOS requires it to read and change mouse input. Nothing ever leaves your Mac.") {
+            Notice(symbol: "lock.shield", title: AppModel.hasProtectionOverride ? "Whisker needs your permission" : "Whisker needs Accessibility access",
+                   text: AppModel.hasProtectionOverride
+                       ? "Under Privacy & Security › System & App Protection Override, click +, add Whisker and choose Override System Protections. macOS shows the same warning for every app that changes mouse input."
+                       : "macOS requires it to read and change mouse input. Nothing ever leaves your Mac.") {
                 Button("Allow…") { model.requestPermission() }.buttonStyle(.borderedProminent)
             }
         }
@@ -65,16 +68,19 @@ private struct Notice<Trailing: View>: View {
     }
 }
 
-/// Chooses between the settings for all apps and those of a single app.
+/// Chooses between the settings for everything and those of a single app or mouse.
 private struct ScopePicker: View {
     @ObservedObject var model: AppModel
     var body: some View {
         let custom = model.config.apps.filter { $0.behavior != nil }
-        if !custom.isEmpty {
+        let mice = model.config.mice.filter { $0.mode == .own }
+        if !custom.isEmpty || !mice.isEmpty {
             Section {
                 Picker("Settings for", selection: $model.scope) {
                     Text("All Apps").tag(String?.none)
                     ForEach(custom) { Text(verbatim: $0.name).tag(String?.some($0.bundleID)) }
+                    if !mice.isEmpty { Divider() }
+                    ForEach(mice) { Text(verbatim: $0.name).tag(String?.some(AppModel.mouseScope + $0.id)) }
                 }
             }
         }
@@ -166,7 +172,7 @@ private struct EffectMenu: View {
         case .drag: ForEach(DragEffect.allCases, id: \.self) { item(.drag($0)) }
         case .scroll: ForEach(ScrollEffect.allCases, id: \.self) { item(.scroll($0)) }
         case .click, .hold:
-            ForEach([.lookUp, .smartZoom, .middleClick] as [SystemAction], id: \.self) { item(.action(.system($0))) }
+            ForEach([.lookUp, .smartZoom, .middleClick, .autoScroll] as [SystemAction], id: \.self) { item(.action(.system($0))) }
             Divider()
             ForEach([.back, .forward] as [SystemAction], id: \.self) { item(.action(.system($0))) }
             Divider()
@@ -234,6 +240,10 @@ private struct ScrollingTab: View {
                     Text("Reverse direction")
                     Text("Only for the mouse. Your trackpad stays as it is.")
                 }
+                Toggle(isOn: $model.edited.scroll.reversedSideways) {
+                    Text("Reverse sideways direction")
+                    Text("For wheels that tilt or turn sideways, and for scrolling sideways with a key.")
+                }
             }
             Section("Hold while scrolling") {
                 keys("Scroll Sideways", $model.edited.scroll.horizontalKeys)
@@ -250,6 +260,66 @@ private struct ScrollingTab: View {
             Text("None").tag(Modifiers([]))
             ForEach(1..<16, id: \.self) { Text(verbatim: Modifiers(rawValue: $0).symbols).tag(Modifiers(rawValue: $0)) }
         }
+    }
+}
+
+// MARK: - Mice
+
+private struct MiceTab: View {
+    @ObservedObject var model: AppModel
+    var body: some View {
+        Form {
+            if model.allMice.isEmpty { Section { Text("No mouse connected.").foregroundStyle(.secondary) } }
+            ForEach(model.allMice) { mouse in
+                Section {
+                    Picker("Buttons and scrolling", selection: $model[mouse: mouse].mode) {
+                        Text("Same as other mice").tag(MouseProfile.Mode.shared)
+                        Text("Own settings").tag(MouseProfile.Mode.own)
+                        Text("Whisker off").tag(MouseProfile.Mode.off)
+                    }
+                    Toggle(isOn: Binding(get: { model[mouse: mouse].pointer != nil }, set: { model[mouse: mouse].pointer = $0 ? PointerSettings() : nil })) {
+                        Text("Change how the pointer moves")
+                        Text("Otherwise macOS decides, as set in System Settings.")
+                    }
+                    if let pointer = model[mouse: mouse].pointer {
+                        let speed = Binding(get: { log2(pointer.speed) }, set: { model[mouse: mouse].pointer?.speed = pow(2, $0) })
+                        LabeledContent("Pointer speed") {
+                            HStack {
+                                Slider(value: speed, in: -2...2, step: 0.25).frame(width: 200)
+                                Text(verbatim: String(format: "%.2g×", pointer.speed)).monospacedDigit().frame(width: 44, alignment: .trailing)
+                            }
+                        }
+                        Toggle(isOn: Binding(get: { !pointer.linear }, set: { model[mouse: mouse].pointer?.linear = !$0 })) {
+                            Text("Pointer acceleration")
+                            Text("When off, the same hand movement always covers the same distance.")
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text(verbatim: mouse.name)
+                        if mouse.id == model.currentMouse { Text("In use").font(.caption).foregroundStyle(.tint) }
+                        if !model.connectedMice.contains(mouse) { Text("Not connected").font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+            }
+            Section {
+                Toggle(isOn: $model.config.logitechButtons) {
+                    Text("Use extra Logitech buttons (beta)")
+                    Text("The thumb button and the button behind the wheel on MX mice. Quit Logitech's own software first.")
+                }
+                if model.config.logitechButtons {
+                    if model.logitechFound.isEmpty {
+                        Text("No extra buttons found yet. Move the mouse to wake it up.").foregroundStyle(.secondary)
+                    } else {
+                        LabeledContent("Found") { Text(verbatim: model.logitechFound.sorted().map(Trigger.name(of:)).joined(separator: ", ")) }
+                    }
+                }
+            } footer: {
+                Text("If you give an app its own settings, they count for every mouse while that app is in front.")
+                    .foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .formStyle(.grouped)
     }
 }
 

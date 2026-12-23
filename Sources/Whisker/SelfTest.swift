@@ -9,6 +9,7 @@ import WhiskerCore
 final class SelfTest: NSObject {
     private let report: URL
     private let engine = Engine()
+    private let mice = Mice()
     private let view = ProbeView()
     private var window: NSWindow!
     private var lines: [String] = []
@@ -97,8 +98,51 @@ final class SelfTest: NSObject {
         check("recording", DispatchQueue.main.sync { recorded } == [Trigger(4, .click, count: 2), Trigger(5, .scroll)]
             && leaked.isEmpty, "\(leaked.count) events leaked")
 
+        behavior.mappings = [Mapping(Trigger(3, .click), .action(.system(.autoScroll)))]
+        use(behavior)
+        let auto = events {
+            press(3); pause(0.4)
+            let start = pointer
+            mouse(.mouseMoved, 1, at: CGPoint(x: start.x, y: start.y + 60))
+            pause(0.4)
+        }.filter { $0.type == .scrollWheel }
+        check("Auto Scroll follows the pointer", auto.count > 10 && auto.allSatisfy { $0.scrollingDeltaY <= 0 && $0.scrollingDeltaX == 0 }, "\(auto.count) events")
+        let clicks = events { left(true); left(false) }
+        check("a click ends it", !clicks.contains { $0.type == .leftMouseDown || $0.type == .leftMouseUp }, "")
+        let normal = events { left(true); left(false) }
+        check("and the next click works", normal.contains { $0.type == .leftMouseDown } && normal.contains { $0.type == .leftMouseUp }
+            && !normal.contains { $0.type == .scrollWheel }, "")
+
+        behavior.mappings = [Mapping(Trigger(101, .drag), .drag(.scroll)), Mapping(Trigger(101, .click), .action(.system(.smartZoom)))]
+        use(behavior)
+        let thumb = events { engine.extra(101, down: true); pause(0.04); engine.extra(101, down: false) }
+        check("extra button click", thumb.contains { $0.type == .smartMagnify }, "simulated")
+        let thumbDrag = events {
+            engine.extra(101, down: true)
+            pause(0.1)
+            let start = pointer
+            for step in 1...20 { mouse(.mouseMoved, 1, at: CGPoint(x: start.x, y: start.y + Double(step) * 5), dy: 5); pause(0.01) }
+            engine.extra(101, down: false)
+        }
+        check("extra button drag", thumbDrag.contains { $0.type == .scrollWheel && $0.scrollingDeltaY != 0 }, "simulated")
+
+        // Changes the pointer for a moment and puts it back. Names of devices stay out of the report.
+        for (number, device) in mice.devices().enumerated() {
+            guard let before = mice.state(of: device.id) else { continue }
+            var profile = MouseProfile(id: device.id, name: device.name), pointer = PointerSettings()
+            pointer.speed = 2
+            pointer.linear = true
+            profile.pointer = pointer
+            mice.apply([profile])
+            let during = mice.state(of: device.id)
+            mice.apply([])
+            let after = mice.state(of: device.id)
+            check("pointer of mouse \(number + 1)", during?.resolution == pointer.resolution(from: before.resolution) && during?.linear == 1
+                && after.map { $0 == before } == true, "\(before) → \(during.map { "\($0)" } ?? "?") → \(after.map { "\($0)" } ?? "?")")
+        }
+
         behavior.mappings = Defaults.fullGestures
-        engine.apply(behavior, lockPointer: true)
+        engine.apply(ActiveBehavior(shared: behavior), lockPointer: true)
         center()
         let origin = pointer
         dragButton(5, dx: 150, dy: 0)
@@ -152,7 +196,7 @@ final class SelfTest: NSObject {
 
     // MARK: Input
 
-    private func use(_ behavior: Behavior) { engine.apply(behavior, lockPointer: false); pause(0.05) }
+    private func use(_ behavior: Behavior) { engine.apply(ActiveBehavior(shared: behavior), lockPointer: false); pause(0.05) }
     private func pause(_ seconds: Double) { Thread.sleep(forTimeInterval: seconds) }
     private func events(_ body: () -> Void) -> [NSEvent] {
         center()
@@ -200,6 +244,10 @@ final class SelfTest: NSObject {
         pause(0.2)
         button(4, false)
     }
+    private func left(_ down: Bool) {
+        CGEvent(mouseEventSource: source, mouseType: down ? .leftMouseDown : .leftMouseUp, mouseCursorPosition: pointer, mouseButton: .left)?.post(tap: .cghidEventTap)
+        pause(0.04)
+    }
     private func press(_ number: Int) { button(number, true); button(number, false) }
     private func dragButton(_ number: Int, dx: Double, dy: Double) {
         let steps = 24.0, origin = pointer
@@ -221,6 +269,8 @@ final class SelfTest: NSObject {
         override func smartMagnify(with event: NSEvent) { events.append(event) }
         override func swipe(with event: NSEvent) { events.append(event) }
         override func otherMouseDown(with event: NSEvent) { events.append(event) }
+        override func mouseDown(with event: NSEvent) { events.append(event) }
+        override func mouseUp(with event: NSEvent) { events.append(event) }
         override func keyDown(with event: NSEvent) { events.append(event) }
         override func performKeyEquivalent(with event: NSEvent) -> Bool { events.append(event); return true }
     }

@@ -26,7 +26,7 @@ public struct KeyCombo: Codable, Hashable, Sendable {
 public enum SystemAction: String, Codable, CaseIterable, Sendable {
     case missionControl, appExpose, showDesktop, launchpad
     case spaceLeft, spaceRight
-    case lookUp, smartZoom, back, forward, middleClick
+    case lookUp, smartZoom, back, forward, middleClick, autoScroll
 }
 
 public enum MediaKey: String, Codable, CaseIterable, Sendable {
@@ -110,6 +110,8 @@ public struct ScrollSettings: Codable, Hashable, Sendable {
     public var precise = true
     /// Flips the mouse wheel only; the trackpad keeps its own direction.
     public var reversed = true
+    /// The same for wheels that turn or tilt sideways.
+    public var reversedSideways = true
     public var horizontalKeys: Modifiers = .shift
     public var zoomKeys: Modifiers = .command
     public var preciseKeys: Modifiers = .option
@@ -127,10 +129,10 @@ public struct ScrollSettings: Codable, Hashable, Sendable {
     }
 
     /// True when wheel events can go through completely untouched.
-    public var isNative: Bool { smoothness == .off && speed == .system && !precise && !reversed }
+    public var isNative: Bool { smoothness == .off && speed == .system && !precise && !reversed && !reversedSideways }
 
     enum CodingKeys: String, CodingKey {
-        case smoothness, speed, precise, reversed, horizontalKeys, zoomKeys, preciseKeys, fastKeys
+        case smoothness, speed, precise, reversed, reversedSideways, horizontalKeys, zoomKeys, preciseKeys, fastKeys
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -138,6 +140,8 @@ public struct ScrollSettings: Codable, Hashable, Sendable {
         speed = try c.decodeIfPresent(ScrollSpeed.self, forKey: .speed) ?? speed
         precise = try c.decodeIfPresent(Bool.self, forKey: .precise) ?? precise
         reversed = try c.decodeIfPresent(Bool.self, forKey: .reversed) ?? reversed
+        // One setting used to cover both.
+        reversedSideways = try c.decodeIfPresent(Bool.self, forKey: .reversedSideways) ?? reversed
         horizontalKeys = try c.decodeIfPresent(Modifiers.self, forKey: .horizontalKeys) ?? horizontalKeys
         zoomKeys = try c.decodeIfPresent(Modifiers.self, forKey: .zoomKeys) ?? zoomKeys
         preciseKeys = try c.decodeIfPresent(Modifiers.self, forKey: .preciseKeys) ?? preciseKeys
@@ -168,23 +172,90 @@ public struct AppProfile: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
+public struct PointerSettings: Codable, Hashable, Sendable {
+    /// Compared to what macOS does on its own.
+    public var speed = 1.0
+    /// The same hand movement always covers the same distance.
+    public var linear = false
+    public init() {}
+
+    /// macOS moves the pointer less the higher it believes the mouse's resolution to be (a 16.16 fixed point number).
+    public func resolution(from original: Int) -> Int {
+        Int((Double(original) / min(max(speed, 0.2), 5)).rounded()).clamped(to: 10 << 16 ... 2000 << 16)
+    }
+}
+
+private extension Int {
+    func clamped(to range: ClosedRange<Int>) -> Int { Swift.min(Swift.max(self, range.lowerBound), range.upperBound) }
+}
+
+public struct MouseProfile: Codable, Hashable, Identifiable, Sendable {
+    public enum Mode: String, Codable, Sendable { case shared, own, off }
+    public var id: String
+    public var name: String
+    /// `nil` leaves the pointer to macOS.
+    public var pointer: PointerSettings?
+    public var mode = Mode.shared
+    /// Only used in `own` mode.
+    public var behavior: Behavior?
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+    public var isDefault: Bool { pointer == nil && mode == .shared }
+}
+
+/// What to do while a certain app is in front, for every mouse.
+public struct ActiveBehavior: Equatable, Sendable {
+    public var shared: Behavior?
+    /// Mice that differ; `nil` inside means hands off.
+    public var mice: [String: Behavior?] = [:]
+    public init(shared: Behavior?, mice: [String: Behavior?] = [:]) {
+        self.shared = shared
+        self.mice = mice
+    }
+    public func behavior(for mouse: String?) -> Behavior? {
+        if let mouse, let own = mice[mouse] { return own }
+        return shared
+    }
+}
+
 public struct Config: Codable, Hashable, Sendable {
     public var enabled = true
     public var base = Behavior()
     public var apps: [AppProfile] = []
     public var lockPointer = false
     public var showMenuBar = false
+    public var mice: [MouseProfile] = []
+    /// Take over buttons that only Logitech's own software can use otherwise.
+    public var logitechButtons = false
 
     public init() {}
 
-    /// The behaviour to use while `bundleID` is the frontmost app; `nil` means hands off.
-    public func behavior(for bundleID: String?) -> Behavior? {
-        guard enabled else { return nil }
-        if let profile = apps.first(where: { $0.bundleID == bundleID }) { return profile.behavior }
-        return base
+    /// The behaviour to use while `bundleID` is the frontmost app. An app's own settings count for every mouse,
+    /// except the ones Whisker is off for.
+    public func behavior(for bundleID: String?) -> ActiveBehavior {
+        guard enabled else { return ActiveBehavior(shared: nil) }
+        var active = ActiveBehavior(shared: base)
+        let app = apps.first { $0.bundleID == bundleID }
+        if let app { active.shared = app.behavior }
+        for mouse in mice {
+            switch mouse.mode {
+            case .off: active.mice[mouse.id] = .some(nil)
+            case .own where app == nil: active.mice[mouse.id] = mouse.behavior ?? base
+            case .own, .shared: break
+            }
+        }
+        return active
     }
 
-    enum CodingKeys: String, CodingKey { case enabled, base, apps, lockPointer, showMenuBar }
+    /// Every button that does something somewhere.
+    public var usedButtons: Set<Int> {
+        let all = [base] + apps.compactMap(\.behavior) + mice.filter { $0.mode == .own }.compactMap(\.behavior)
+        return all.flatMap(\.mappings).reduce(into: []) { $0.insert($1.trigger.button); if let chord = $1.trigger.chord { $0.insert(chord) } }
+    }
+
+    enum CodingKeys: String, CodingKey { case enabled, base, apps, lockPointer, showMenuBar, mice, logitechButtons }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? enabled
@@ -192,6 +263,8 @@ public struct Config: Codable, Hashable, Sendable {
         apps = try c.decodeIfPresent([AppProfile].self, forKey: .apps) ?? apps
         lockPointer = try c.decodeIfPresent(Bool.self, forKey: .lockPointer) ?? lockPointer
         showMenuBar = try c.decodeIfPresent(Bool.self, forKey: .showMenuBar) ?? showMenuBar
+        mice = try c.decodeIfPresent([MouseProfile].self, forKey: .mice) ?? mice
+        logitechButtons = try c.decodeIfPresent(Bool.self, forKey: .logitechButtons) ?? logitechButtons
     }
 }
 

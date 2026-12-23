@@ -15,7 +15,15 @@ final class Engine {
     private var tap: CFMachPort?
     private var timer: CFRunLoopTimer?
 
+    private var active = ActiveBehavior(shared: nil)
+    private var senders = SenderLookup()
+    private var mouse: String?
     private var scroll: ScrollSettings?
+    private var autoScroll: (origin: CGPoint, state: AutoScroll, timer: CFRunLoopTimer, last: Double)?
+    /// Listens to more events for as long as something needs them: clicks that end Auto Scroll, or movement with an extra button held.
+    private var extraTap: CFMachPort?
+    private var swallowedButtons: Set<Int64> = []
+    private var extraButtons: Set<Int> = []
     private var lockPointer = false
     private var onRecord: ((Trigger) -> Void)?
 
@@ -27,6 +35,10 @@ final class Engine {
         var velocity = VelocityTracker()
     }
 
+    /// Called on the main queue.
+    var onMouse: ((String) -> Void)?
+    var onAutoScroll: ((CGPoint?) -> Void)?
+
     init() {
         recorder.recordsEverything = true
         clock = FrameClock(engine: thread) { [weak self] in self?.scroller.frame(time: $0) }
@@ -35,18 +47,34 @@ final class Engine {
 
     // MARK: Control (any thread)
 
-    /// `nil` behaviour means every event passes through untouched.
-    func apply(_ behavior: Behavior?, lockPointer: Bool) {
+    func apply(_ active: ActiveBehavior, lockPointer: Bool) {
         thread.async { [self] in
-            if recognizer.mappings != behavior?.mappings ?? [] {
-                handle(recognizer.reset())
-                recognizer.mappings = behavior?.mappings ?? []
-            }
-            if scroll != behavior?.scroll {
-                scroller.finish()
-                scroll = behavior?.scroll
-            }
+            if active != self.active { endAutoScroll() }
+            self.active = active
             self.lockPointer = lockPointer
+            use(active.behavior(for: mouse))
+        }
+    }
+
+    /// A button macOS doesn't know about went down or up.
+    func extra(_ button: Int, down: Bool) {
+        thread.async { [self] in
+            guard tap != nil else { return }
+            if down { extraButtons.insert(button) } else { extraButtons.remove(button) }
+            updateExtraTap()
+            _ = press(button, down: down, modifiers: Modifiers(CGEventSource.flagsState(.combinedSessionState)), time: ProcessInfo.processInfo.systemUptime)
+        }
+    }
+
+    /// `nil` means every event passes through untouched.
+    private func use(_ behavior: Behavior?) {
+        if recognizer.mappings != behavior?.mappings ?? [] {
+            handle(recognizer.reset())
+            recognizer.mappings = behavior?.mappings ?? []
+        }
+        if scroll != behavior?.scroll {
+            scroller.finish()
+            scroll = behavior?.scroll
         }
     }
 
@@ -62,6 +90,9 @@ final class Engine {
     /// Starts listening. Reports whether macOS allowed it.
     func start(_ completion: @escaping (Bool) -> Void) {
         thread.async { [self] in
+            // Enabling a tap that macOS has invalidated crashes on macOS 27.3, so look before touching it.
+            if let tap, !CFMachPortIsValid(tap) { self.tap = nil }
+            if let tap, !CGEvent.tapIsEnabled(tap: tap) { CGEvent.tapEnable(tap: tap, enable: true) }
             let ok = tap != nil || installTap()
             DispatchQueue.main.async { completion(ok) }
         }
@@ -72,26 +103,46 @@ final class Engine {
         thread.async { [self] in
             handle(recognizer.reset())
             scroller.finish()
-            if let tap {
-                CGEvent.tapEnable(tap: tap, enable: false)
-                CFMachPortInvalidate(tap)
-            }
+            endAutoScroll()
+            extraButtons = []
+            swallowedButtons = []
+            updateExtraTap()
+            remove(tap)
             tap = nil
         }
     }
 
     private func installTap() -> Bool {
-        let types: [CGEventType] = [.otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel]
+        tap = makeTap([.otherMouseDown, .otherMouseUp, .otherMouseDragged, .scrollWheel])
+        return tap != nil
+    }
+
+    private func remove(_ tap: CFMachPort?) {
+        guard let tap, CFMachPortIsValid(tap) else { return }
+        CGEvent.tapEnable(tap: tap, enable: false)
+        CFMachPortInvalidate(tap)
+    }
+
+    private func updateExtraTap() {
+        let needed = autoScroll != nil || !swallowedButtons.isEmpty || !extraButtons.isEmpty
+        if needed, extraTap == nil {
+            extraTap = makeTap([.leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .mouseMoved, .leftMouseDragged, .rightMouseDragged])
+        } else if !needed {
+            remove(extraTap)
+            extraTap = nil
+        }
+    }
+
+    private func makeTap(_ types: [CGEventType]) -> CFMachPort? {
         let mask = types.reduce(CGEventMask(0)) { $0 | 1 << $1.rawValue }
         guard let port = CGEvent.tapCreate(tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap,
                                            eventsOfInterest: mask, callback: { _, type, event, context in
             Unmanaged<Engine>.fromOpaque(context!).takeUnretainedValue().process(type, event)
                 ? Unmanaged.passUnretained(event) : nil
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
-        tap = port
+        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return nil }
         CFRunLoopAddSource(CFRunLoopGetCurrent(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
-        return true
+        return port
     }
 
     // MARK: Events
@@ -102,32 +153,31 @@ final class Engine {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
             handle(recognizer.reset())
-            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            endAutoScroll()
+            for port in [tap, extraTap] { if let port, CFMachPortIsValid(port) { CGEvent.tapEnable(tap: port, enable: true) } }
             return true
         case _ where event.getIntegerValueField(.eventSourceUserData) == GestureEvents.tag:
             return true
-        case .otherMouseDown, .otherMouseUp:
-            let active = onRecord == nil ? recognizer : recorder
-            let button = Int(event.getIntegerValueField(.mouseEventButtonNumber)) + 1
-            let result = type == .otherMouseDown
-                ? active.down(button, modifiers: Modifiers(event.flags), time: time)
-                : active.up(button, time: time)
-            handle(result.outputs)
-            schedulePoll()
-            // A button that was pressed before recording started still belongs to the normal recognizer.
-            if !result.consume, onRecord != nil, type == .otherMouseUp {
-                let late = recognizer.up(button, time: time)
-                handle(late.outputs)
-                return !late.consume
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            let number = event.getIntegerValueField(.mouseEventButtonNumber)
+            let down = [.leftMouseDown, .rightMouseDown, .otherMouseDown].contains(type)
+            if down, autoScroll != nil { // any click ends it, and does nothing else
+                swallowedButtons.insert(number)
+                endAutoScroll()
+                return false
             }
-            return !result.consume
-        case .otherMouseDragged:
+            if !down, swallowedButtons.remove(number) != nil { updateExtraTap(); return false }
+            guard number > 1 else { return true }
+            follow(event)
+            return !press(Int(number) + 1, down: down, modifiers: Modifiers(event.flags), time: time)
+        case .otherMouseDragged, .mouseMoved, .leftMouseDragged, .rightMouseDragged:
+            guard type == .otherMouseDragged || !extraButtons.isEmpty else { return true }
             let active = onRecord == nil ? recognizer : recorder
             let result = active.moved(dx: event.getDoubleValueField(.mouseEventDeltaX),
                                       dy: event.getDoubleValueField(.mouseEventDeltaY), time: time)
             handle(result.outputs)
             schedulePoll()
-            if result.motion == .asMove { event.type = .mouseMoved }
+            if result.motion == .asMove, type == .otherMouseDragged { event.type = .mouseMoved }
             return result.motion != .consume
         case .scrollWheel:
             return processWheel(event, time: time)
@@ -136,9 +186,64 @@ final class Engine {
         }
     }
 
+    /// Returns whether the button is ours.
+    private func press(_ button: Int, down: Bool, modifiers: Modifiers, time: Double) -> Bool {
+        let active = onRecord == nil ? recognizer : recorder
+        let result = down ? active.down(button, modifiers: modifiers, time: time) : active.up(button, time: time)
+        handle(result.outputs)
+        schedulePoll()
+        // A button that was pressed before recording started still belongs to the normal recognizer.
+        if !result.consume, onRecord != nil, !down {
+            let late = recognizer.up(button, time: time)
+            handle(late.outputs)
+            return late.consume
+        }
+        return result.consume
+    }
+
+    /// Switches to the settings of the mouse in use.
+    private func follow(_ event: CGEvent) {
+        guard let sender = senders.mouse(for: event), sender != mouse else { return }
+        mouse = sender
+        use(active.behavior(for: sender))
+        DispatchQueue.main.async { self.onMouse?(sender) }
+    }
+
+    // MARK: Auto Scroll
+
+    private func toggleAutoScroll() {
+        guard autoScroll == nil else { return endAutoScroll() }
+        scroller.finish()
+        let origin = CGEvent(source: nil)?.location ?? .zero
+        let timer = CFRunLoopTimerCreateWithHandler(nil, CFAbsoluteTimeGetCurrent(), 1 / 90, 0, 0) { [weak self] _ in self?.stepAutoScroll() }!
+        CFRunLoopAddTimer(CFRunLoopGetCurrent(), timer, .commonModes)
+        autoScroll = (origin, AutoScroll(), timer, ProcessInfo.processInfo.systemUptime)
+        updateExtraTap()
+        DispatchQueue.main.async { self.onAutoScroll?(origin) }
+    }
+
+    private func stepAutoScroll() {
+        guard var current = autoScroll, let pointer = CGEvent(source: nil)?.location else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let step = current.state.step(dx: pointer.x - current.origin.x, dy: pointer.y - current.origin.y, seconds: min(now - current.last, 0.05))
+        current.last = now
+        autoScroll = current
+        if step.dx != 0 || step.dy != 0 { GestureEvents.scroll(dx: step.dx, dy: step.dy).map { GestureEvents.post($0) } } // giving it a location would move the pointer there
+    }
+
+    private func endAutoScroll() {
+        guard let current = autoScroll else { return }
+        CFRunLoopTimerInvalidate(current.timer)
+        autoScroll = nil
+        updateExtraTap()
+        DispatchQueue.main.async { self.onAutoScroll?(nil) }
+    }
+
     private func processWheel(_ event: CGEvent, time: Double) -> Bool {
         // Trackpads and the Magic Mouse send continuous events; those are already good.
         guard event.getIntegerValueField(.scrollWheelEventIsContinuous) == 0 else { return true }
+        if autoScroll != nil { endAutoScroll(); return false }
+        follow(event)
 
         if onRecord != nil {
             guard let trigger = recorder.scrolled(time: time).mapping?.trigger else { return true }
@@ -163,7 +268,7 @@ final class Engine {
         guard native != 0 else { return true }
 
         if effect == nil, settings.smoothness == .off, settings.speed == .system, !settings.precise {
-            flip(event)
+            flip(event, vertical: settings.reversed, sideways: settings.reversedSideways)
             return true
         }
 
@@ -181,7 +286,7 @@ final class Engine {
             scroller.add(distance * physical, to: effect == .zoom ? .zoom : .desktop,
                          smoothness: .regular, flags: [], time: time)
         default:
-            let signed = distance * Double(settings.reversed ? -direction : direction)
+            let signed = distance * Double((isSideways ? settings.reversedSideways : settings.reversed) ? -direction : direction)
             let horizontal = isSideways || effect == .horizontal
             // The app must not see the key that only selected the effect.
             var flags = event.flags
@@ -199,7 +304,7 @@ final class Engine {
     }
 
     /// Reverses a native wheel event in place.
-    private func flip(_ event: CGEvent) {
+    private func flip(_ event: CGEvent, vertical: Bool, sideways: Bool) {
         let line: [CGEventField] = [.scrollWheelEventDeltaAxis1, .scrollWheelEventDeltaAxis2]
         let point: [CGEventField] = [.scrollWheelEventPointDeltaAxis1, .scrollWheelEventPointDeltaAxis2]
         let fixed: [CGEventField] = [.scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis2]
@@ -207,10 +312,10 @@ final class Engine {
         let lines = line.map(event.getIntegerValueField)
         let points = point.map(event.getDoubleValueField)
         let fixeds = fixed.map(event.getDoubleValueField)
-        for i in 0..<2 {
-            event.setIntegerValueField(line[i], value: -lines[i])
-            event.setDoubleValueField(point[i], value: -points[i])
-            event.setDoubleValueField(fixed[i], value: -fixeds[i])
+        for (i, sign) in [vertical ? -1.0 : 1, sideways ? -1.0 : 1].enumerated() {
+            event.setIntegerValueField(line[i], value: lines[i] * Int64(sign))
+            event.setDoubleValueField(point[i], value: points[i] * sign)
+            event.setDoubleValueField(fixed[i], value: fixeds[i] * sign)
         }
     }
 
@@ -227,7 +332,7 @@ final class Engine {
             }
             switch output {
             case .perform(let mapping):
-                if case .action(let action) = mapping.effect { SystemActions.perform(action) }
+                if mapping.effect == .action(.system(.autoScroll)) { toggleAutoScroll() } else if case .action(let action) = mapping.effect { SystemActions.perform(action) }
             case .nativeClick(let button): SystemActions.click(button: button)
             case .beginDrag(let mapping, let dx, let dy):
                 if case .drag(let effect) = mapping.effect { beginDrag(effect, dx: dx, dy: dy) }

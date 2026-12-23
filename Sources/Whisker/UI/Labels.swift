@@ -17,7 +17,14 @@ extension Trigger {
         return prefix + String(format: tr("%@ while holding %@"), main, Self.name(of: chord))
     }
     static func name(of button: Int) -> String {
-        button == 3 ? tr("Middle Button") : String(format: tr("Button %@"), "\(button)")
+        switch button {
+        case 3: return tr("Middle Button")
+        case 101: return tr("Thumb Button")
+        case 102: return tr("Wheel Mode Button")
+        case 103: return tr("DPI Button")
+        case 104: return tr("Haptic Panel")
+        default: return String(format: tr("Button %@"), "\(button)")
+        }
     }
     var symbol: String {
         switch gesture {
@@ -43,6 +50,7 @@ extension SystemAction {
         case .back: return tr("Back")
         case .forward: return tr("Forward")
         case .middleClick: return tr("Middle Click")
+        case .autoScroll: return tr("Auto Scroll")
         }
     }
 }

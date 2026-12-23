@@ -19,6 +19,7 @@ final class DemoRecorder {
             DemoRecorder().buttons(folder.appending(path: "buttons.gif"))
             DemoRecorder().scrolling(folder.appending(path: "scrolling.gif"))
             DemoRecorder().apps(folder.appending(path: "apps.gif"))
+            DemoRecorder().mice(folder.appending(path: "mice.png"))
         }
         let still = DemoRecorder()
         still.settle()
@@ -104,6 +105,18 @@ final class DemoRecorder {
         act { self.model.edited.scroll.smoothness = .high }
         hold(1.8)
         write(gif: url)
+    }
+
+    private func mice(_ url: URL) {
+        // Made-up mice, so recording never changes the real ones.
+        model.connectedMice = [.init(id: "demo:1", name: "Desk Mouse"), .init(id: "demo:2", name: "Travel Mouse")]
+        var pointer = PointerSettings()
+        pointer.speed = 1.41
+        pointer.linear = true
+        model[mouse: model.connectedMice[0]].pointer = pointer
+        model.tab = .mice
+        settle()
+        write(png: url)
     }
 
     // MARK: Recording

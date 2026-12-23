@@ -33,7 +33,7 @@ enum AppLanguage: String, CaseIterable {
 }
 
 /// Which settings tab is open.
-enum SettingsTab { case buttons, scrolling, apps, general }
+enum SettingsTab { case buttons, scrolling, mice, apps, general }
 
 /// Loads and saves the configuration as readable JSON.
 struct ConfigStore {
@@ -67,6 +67,9 @@ struct ConfigStore {
 final class AppModel: ObservableObject {
     let engine = Engine()
     private let store: ConfigStore
+    private let mice = Mice()
+    private let logitech = LogitechLink()
+    private let marker = AutoScrollMarker()
 
     @Published var config: Config {
         didSet {
@@ -75,9 +78,14 @@ final class AppModel: ObservableObject {
             applyBehavior()
         }
     }
-    @Published private(set) var trusted = false
+    @Published private(set) var trusted = false { didSet { if trusted != oldValue { applyLogitech() } } }
+    @Published var connectedMice: [Mice.Device] = []
+    /// The mouse that was used last.
+    @Published private(set) var currentMouse: String?
+    /// Extra Logitech buttons that answered.
+    @Published private(set) var logitechFound: Set<Int> = []
     @Published private(set) var conflictingApp: String?
-    /// Bundle ID of the app profile being edited; `nil` edits the settings for all apps.
+    /// Bundle ID of the app profile being edited, or `mouseScope` and the ID of a mouse; `nil` edits the settings for everything else.
     @Published var scope: String?
     @Published var tab = SettingsTab.buttons
     @Published var highlighted: Trigger?
@@ -85,6 +93,7 @@ final class AppModel: ObservableObject {
         didSet {
             guard isRecording != oldValue else { return }
             engine.record(isRecording ? { [weak self] in self?.recorded($0) } : nil)
+            applyLogitech()
         }
     }
     /// The mapping waiting for a keyboard shortcut to be pressed.
@@ -101,6 +110,16 @@ final class AppModel: ObservableObject {
         center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
             self?.applyBehavior()
         }
+        center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            // Settings kept in a mouse's memory may be gone.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { self?.refreshMice(); self?.logitech.restart() }
+        }
+        engine.onMouse = { [weak self] in self?.currentMouse = $0 }
+        engine.onAutoScroll = { [weak self] in self?.marker.show(at: $0) }
+        logitech.onButton = { [engine] in engine.extra($0, down: $1) }
+        logitech.onFound = { [weak self] in self?.logitechFound = $0 }
+        mice.observe { [weak self] in self?.refreshMice() }
+        connectedMice = mice.devices()
         applyBehavior()
         checkPermission()
         permissionTimer = .scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.checkPermission() }
@@ -111,17 +130,20 @@ final class AppModel: ObservableObject {
 
     func requestPermission() {
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        if Self.hasProtectionOverride, let pane = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(pane) }
     }
+    /// macOS 27.3 renamed the permission and has the user add the app by hand.
+    static let hasProtectionOverride = ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 27, minorVersion: 3, patchVersion: 0))
 
     private func checkPermission() {
         let conflict = Self.otherMouseApp()
         if conflict != conflictingApp { conflictingApp = conflict }
 
         let now = AXIsProcessTrusted()
-        guard now != trusted else { return }
         if now {
-            engine.start { [weak self] ok in self?.trusted = ok }
-        } else {
+            // Also brings the event tap back if macOS dropped it.
+            engine.start { [weak self] ok in if self?.trusted != ok { self?.trusted = ok } }
+        } else if trusted {
             engine.stop()
             trusted = false
         }
@@ -148,13 +170,56 @@ final class AppModel: ObservableObject {
     private func applyBehavior() {
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         engine.apply(config.behavior(for: front), lockPointer: config.lockPointer)
+        mice.apply(config.enabled ? config.mice : [])
+        applyLogitech()
     }
+
+    private func applyLogitech() {
+        guard config.enabled, config.logitechButtons, trusted else { return logitech.use(nil) }
+        // Only buttons with an action are taken over; the others keep doing what the mouse does with them.
+        logitech.use(isRecording ? LogitechDevice.numbers : config.usedButtons.intersection(LogitechDevice.numbers))
+    }
+
+    private func refreshMice() {
+        let devices = mice.devices()
+        if devices != connectedMice { connectedMice = devices }
+        mice.apply(config.enabled ? config.mice : [])
+    }
+
+    /// Puts the mice back the way they were.
+    func finish() {
+        mice.apply([])
+        logitech.finish()
+    }
+
+    // MARK: Mice
+
+    static let mouseScope = "mouse:"
+
+    /// Connected mice, then the ones that only have settings.
+    var allMice: [Mice.Device] {
+        connectedMice + config.mice.filter { mouse in !connectedMice.contains { $0.id == mouse.id } }.map { Mice.Device(id: $0.id, name: $0.name) }
+    }
+    subscript(mouse device: Mice.Device) -> MouseProfile {
+        get { config.mice.first { $0.id == device.id } ?? MouseProfile(id: device.id, name: device.name) }
+        set {
+            var new = newValue
+            if new.mode == .own, new.behavior == nil { new.behavior = config.base }
+            if new.mode != .own, scope == Self.mouseScope + device.id { scope = nil }
+            if let index = config.mice.firstIndex(where: { $0.id == device.id }) {
+                if new.isDefault { config.mice.remove(at: index) } else { config.mice[index] = new }
+            } else if !new.isDefault { config.mice.append(new) }
+        }
+    }
+    private var editedMouse: Int? { config.mice.firstIndex { Self.mouseScope + $0.id == scope } }
 
     /// The behaviour shown in the settings window.
     var edited: Behavior {
-        get { config.apps.first { $0.bundleID == scope }?.behavior ?? config.base }
+        get { config.apps.first { $0.bundleID == scope }?.behavior ?? editedMouse.flatMap { config.mice[$0].behavior } ?? config.base }
         set {
-            if let index = config.apps.firstIndex(where: { $0.bundleID == scope }) {
+            if let index = editedMouse {
+                config.mice[index].behavior = newValue
+            } else if let index = config.apps.firstIndex(where: { $0.bundleID == scope }) {
                 config.apps[index].behavior = newValue
             } else {
                 config.base = newValue
